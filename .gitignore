@@ -1,0 +1,22 @@
+# Media files (downloaded recordings)
+*.mp4
+*.m4a
+*.webm
+*.part
+*.download
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs & temp
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Node
+node_modules/
+package-lock.json
+

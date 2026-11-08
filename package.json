@@ -1,0 +1,14 @@
+{
+  "name": "zoom-video-downloader",
+  "version": "1.0.0",
+  "description": "Fast, standalone tool to download full-resolution Zoom cloud recordings without restrictions.",
+  "main": "zoom-dl.js",
+  "scripts": {
+    "start": "node zoom-dl.js --ui",
+    "download": "node zoom-dl.js"
+  },
+  "keywords": ["zoom", "downloader", "recording", "mp4"],
+  "author": "",
+  "license": "MIT"
+}
+
