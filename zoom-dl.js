@@ -50,8 +50,227 @@ function sanitizeFilename(name) {
   return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
 }
 
+// Helper to manage cookies across redirects and API calls
+function createCookieJar() {
+  const cookieMap = {};
+  return {
+    merge(res) {
+      const list = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+      for (const c of list) {
+        const [pair] = c.split(';');
+        const idx = pair.indexOf('=');
+        if (idx !== -1) {
+          cookieMap[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
+        }
+      }
+    },
+    header() {
+      return Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join('; ');
+    }
+  };
+}
+
+// Helper to parse window.__data__ fields from classic Zoom recording-player pages
+function parseClassicPlayerData(html) {
+  const dataBlockMatch = html.match(/window\.__data__\s*=\s*\{([\s\S]*?)\};/);
+  if (!dataBlockMatch) return null;
+  const block = dataBlockMatch[1];
+  const strField = (name) => {
+    const m = block.match(new RegExp(`${name}:\\s*['"]([^'"]*)['"]`));
+    return m ? m[1] : '';
+  };
+  const boolField = (name) => {
+    const m = block.match(new RegExp(`${name}:\\s*(true|false)`));
+    return m ? m[1] === 'true' : false;
+  };
+  return {
+    meetingId: strField('meetingId'),
+    fileId: strField('fileId'),
+    isFromShare: boolField('isFromShare'),
+    accessLevel: strField('accessLevel'),
+    nwsDomain: strField('nwsDomain'),
+    hybridRecordingPlay: boolField('hybridRecordingPlay'),
+    nodeNmsPresig: strField('nodeNmsPresig')
+  };
+}
+
+// Check whether an HTML page or API error specifically indicates a passcode gate
+function isPasscodeRequiredHtml(html) {
+  return /id=["']?passcode["']?|name=["']?passcode["']?|Enter the passcode/i.test(html);
+}
+
 /**
- * Fetches recording information from a Zoom share link
+ * Fetches recording media details from the newer fe-unified-player (__zm_unified_player__)
+ */
+async function fetchUnifiedPlayerMedia(pageHtml, urlObj, finalPageUrl, password, cookieJar, userAgent) {
+  const playInfoMatch = pageHtml.match(/playInfoApi:\s*"([^"]+)"/);
+  const apiDomainMatch = pageHtml.match(/apiDomain:\s*"([^"]+)"/);
+
+  const apiDomain = apiDomainMatch ? apiDomainMatch[1] : (urlObj.origin || 'https://us02web.zoom.us');
+  let playInfoApi = playInfoMatch[1].replace(/\\\//g, '/');
+
+  if (password && !playInfoApi.includes('pwd=')) {
+    const sep = playInfoApi.includes('?') ? '&' : '?';
+    playInfoApi += `${sep}pwd=${encodeURIComponent(password)}`;
+  }
+
+  const playInfoRes = await fetchWithRetry(apiDomain + playInfoApi, {
+    headers: {
+      'User-Agent': userAgent,
+      'Referer': finalPageUrl,
+      'Cookie': cookieJar.header(),
+      'Accept': 'application/json, text/plain, */*'
+    }
+  });
+  cookieJar.merge(playInfoRes);
+
+  if (!playInfoRes.ok) {
+    throw new Error(`Failed to fetch play info: HTTP ${playInfoRes.status} ${playInfoRes.statusText}`);
+  }
+
+  const playInfoData = await playInfoRes.json();
+  if (!playInfoData.status && playInfoData.errorMessage) {
+    throw new Error(`Zoom API error: ${playInfoData.errorMessage}`);
+  }
+
+  const mediaInfo = playInfoData.result?.mediaInfo;
+  if (!mediaInfo) {
+    throw new Error('No media information found in Zoom response.');
+  }
+
+  const playUrl = mediaInfo.playUrl || mediaInfo.multipleSourceInfo?.speakerWithShare?.playUrl;
+  if (!playUrl) {
+    throw new Error('No downloadable video stream URL found for this recording.');
+  }
+
+  return {
+    topic: mediaInfo.mediaTopic || 'Zoom Recording',
+    owner: mediaInfo.ownerName || 'Unknown Host',
+    durationSeconds: mediaInfo.mediaDuration || 0,
+    createdTimeStr: mediaInfo.createdTimeStr || '',
+    playUrl,
+    referer: finalPageUrl,
+    thumbnailUrl: mediaInfo.playThumbnail?.thumbnailUrls?.[0] || null
+  };
+}
+
+/**
+ * Fetches recording media details from the classic recording-player (window.__data__)
+ * Used by learn.zoom.us, /rec/play/... links, and enterprise/education Zoom domains.
+ */
+async function fetchClassicPlayerMedia(pageHtml, shareUrl, currentUrl, password, cookieJar, userAgent) {
+  let pageData = parseClassicPlayerData(pageHtml);
+  let activeUrl = currentUrl;
+
+  const fetchPlayerJson = async (apiPath, refererUrl, apiOrigin) => {
+    const res = await fetchWithRetry(apiOrigin + apiPath, {
+      headers: {
+        'User-Agent': userAgent,
+        'Referer': refererUrl,
+        'Cookie': cookieJar.header(),
+        'Accept': 'application/json, text/plain, */*'
+      }
+    });
+    cookieJar.merge(res);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch recording info: HTTP ${res.status} ${res.statusText}`);
+    }
+    const json = await res.json();
+    if (json.errorCode && json.errorCode !== 0) {
+      if (json.errorCode === 3300 || /passcode|password/i.test(json.errorMessage || '')) {
+        throw new Error('This recording is password protected. Please provide the passcode with --password <passcode>');
+      }
+      throw new Error(`Zoom API error (${json.errorCode}): ${json.errorMessage || 'Unknown error'}`);
+    }
+    return json.result;
+  };
+
+  let result = null;
+  let u = new URL(activeUrl);
+  let guestPrefix = pageData.nwsDomain ? '/guest' : '';
+  let apiOrigin = pageData.nwsDomain || u.origin;
+
+  if (pageData.isFromShare && pageData.meetingId) {
+    const query = new URLSearchParams(u.search);
+    query.set('originDomain', u.host);
+    if (pageData.accessLevel) query.set('accessLevel', pageData.accessLevel);
+    if (password) query.set('pwd', password);
+
+    const shareInfoPath = `/nws/recording/1.0${guestPrefix}/play/share-info/${encodeURIComponent(pageData.meetingId)}?${query.toString()}`;
+    const shareResult = await fetchPlayerJson(shareInfoPath, activeUrl, apiOrigin);
+
+    if (shareResult?.needRedirect && shareResult.redirectUrl) {
+      const nextUrl = new URL(shareResult.redirectUrl, u.origin);
+      if (shareResult.accessLevel) nextUrl.searchParams.set('accessLevel', shareResult.accessLevel);
+      if (shareResult.canPlayFromShare !== undefined) nextUrl.searchParams.set('canPlayFromShare', String(shareResult.canPlayFromShare));
+      if (shareResult.from) nextUrl.searchParams.set('from', shareResult.from);
+      if (shareResult.continueMode !== undefined) nextUrl.searchParams.set('continueMode', String(shareResult.continueMode));
+      if (shareResult.oldStyle !== undefined) nextUrl.searchParams.set('oldStyle', String(shareResult.oldStyle));
+      if (shareResult.componentName) nextUrl.searchParams.set('componentName', shareResult.componentName);
+      nextUrl.searchParams.set('originRequestUrl', shareUrl);
+
+      const nextRes = await fetchWithRetry(nextUrl.toString(), {
+        headers: {
+          'User-Agent': userAgent,
+          'Referer': activeUrl,
+          'Cookie': cookieJar.header(),
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        },
+        redirect: 'follow'
+      });
+      cookieJar.merge(nextRes);
+      if (!nextRes.ok) {
+        throw new Error(`Failed to load redirected Zoom player page: HTTP ${nextRes.status} ${nextRes.statusText}`);
+      }
+      activeUrl = nextRes.url;
+      u = new URL(activeUrl);
+      const nextHtml = await nextRes.text();
+      pageData = parseClassicPlayerData(nextHtml);
+      if (!pageData) {
+        throw new Error('Could not parse Zoom player configuration after redirect.');
+      }
+      guestPrefix = pageData.nwsDomain ? '/guest' : '';
+      apiOrigin = pageData.nwsDomain || u.origin;
+    } else {
+      result = shareResult;
+    }
+  }
+
+  if (!result && pageData.fileId) {
+    const query = new URLSearchParams(u.search);
+    query.set('originDomain', u.host);
+    if (pageData.hybridRecordingPlay && pageData.nodeNmsPresig) {
+      query.set('nodeNmsPresig', pageData.nodeNmsPresig);
+    }
+    if (pageData.accessLevel) query.set('accessLevel', pageData.accessLevel);
+    if (password) query.set('pwd', password);
+
+    const playInfoPath = `/nws/recording/1.0${guestPrefix}/play/info/${encodeURIComponent(pageData.fileId)}?${query.toString()}`;
+    result = await fetchPlayerJson(playInfoPath, activeUrl, apiOrigin);
+  }
+
+  if (!result) {
+    throw new Error('No media information found in Zoom classic player response.');
+  }
+
+  const playUrl = result.viewMp4Url || result.mp4Url || result.viewMp4WithshareUrl;
+  if (!playUrl) {
+    throw new Error('No downloadable video stream URL found for this recording.');
+  }
+
+  return {
+    topic: result.meet?.topic || result.recording?.displayFileName || 'Zoom Recording',
+    owner: result.meet?.hostName || u.hostname,
+    durationSeconds: result.duration || 0,
+    createdTimeStr: result.meet?.meetingStartTimeStr || '',
+    playUrl,
+    referer: activeUrl,
+    thumbnailUrl: result.viewMp4UrlThumbnail?.thumbnail_urls?.[0] || null
+  };
+}
+
+/**
+ * Fetches recording information from a Zoom share or play link
  */
 async function fetchRecordingInfo(shareUrl, password = '') {
   let urlObj;
@@ -62,6 +281,7 @@ async function fetchRecordingInfo(shareUrl, password = '') {
   }
 
   const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const cookieJar = createCookieJar();
 
   // 1. Fetch initial page
   const initialRes = await fetchWithRetry(shareUrl, {
@@ -77,100 +297,32 @@ async function fetchRecordingInfo(shareUrl, password = '') {
     throw new Error(`Failed to load Zoom share page: HTTP ${initialRes.status} ${initialRes.statusText}`);
   }
 
+  cookieJar.merge(initialRes);
   const finalPageUrl = initialRes.url;
   const pageHtml = await initialRes.text();
 
-  // Extract cookies
-  const cookiesList = initialRes.headers.getSetCookie ? initialRes.headers.getSetCookie() : [];
-  const cookieMap = {};
-  for (const c of cookiesList) {
-    const [pair] = c.split(';');
-    const idx = pair.indexOf('=');
-    if (idx !== -1) {
-      cookieMap[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-    }
+  // 2. Detect player type: newer fe-unified-player vs classic recording-player
+  let media;
+  if (/playInfoApi:\s*"([^"]+)"/.test(pageHtml)) {
+    media = await fetchUnifiedPlayerMedia(pageHtml, urlObj, finalPageUrl, password, cookieJar, userAgent);
+  } else if (parseClassicPlayerData(pageHtml)) {
+    media = await fetchClassicPlayerMedia(pageHtml, shareUrl, finalPageUrl, password, cookieJar, userAgent);
+  } else if (isPasscodeRequiredHtml(pageHtml)) {
+    throw new Error('This recording is password protected. Please provide the passcode with --password <passcode>');
+  } else {
+    throw new Error('Could not find Zoom video player configuration on the page. The link might be expired, require login, or be invalid.');
   }
 
-  function getCookieHeader() {
-    return Object.entries(cookieMap).map(([k, v]) => `${k}=${v}`).join('; ');
-  }
-
-  // Extract __zm_unified_player__
-  const playInfoMatch = pageHtml.match(/playInfoApi:\s*"([^"]+)"/);
-  const apiDomainMatch = pageHtml.match(/apiDomain:\s*"([^"]+)"/);
-
-  if (!playInfoMatch) {
-    // Check if passcode is required
-    if (pageHtml.includes('pwd') || pageHtml.includes('passcode') || pageHtml.includes('Enter the passcode')) {
-      throw new Error('This recording is password protected. Please provide the passcode with --password <passcode>');
-    }
-    throw new Error('Could not find Zoom video player configuration on the page. The link might be expired or invalid.');
-  }
-
-  const apiDomain = apiDomainMatch ? apiDomainMatch[1] : (urlObj.origin || 'https://us02web.zoom.us');
-  let playInfoApi = playInfoMatch[1].replace(/\\\//g, '/');
-
-  if (password && !playInfoApi.includes('pwd=')) {
-    const sep = playInfoApi.includes('?') ? '&' : '?';
-    playInfoApi += `${sep}pwd=${encodeURIComponent(password)}`;
-  }
-
-  const playInfoFullUrl = apiDomain + playInfoApi;
-
-  // 2. Fetch playInfoApi
-  const playInfoRes = await fetchWithRetry(playInfoFullUrl, {
-    headers: {
-      'User-Agent': userAgent,
-      'Referer': finalPageUrl,
-      'Cookie': getCookieHeader(),
-      'Accept': 'application/json, text/plain, */*'
-    }
-  });
-
-  const playCookies = playInfoRes.headers.getSetCookie ? playInfoRes.headers.getSetCookie() : [];
-  for (const c of playCookies) {
-    const [pair] = c.split(';');
-    const idx = pair.indexOf('=');
-    if (idx !== -1) {
-      cookieMap[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim();
-    }
-  }
-
-  if (!playInfoRes.ok) {
-    throw new Error(`Failed to fetch play info: HTTP ${playInfoRes.status} ${playInfoRes.statusText}`);
-  }
-
-  const playInfoData = await playInfoRes.json();
-
-  if (!playInfoData.status && playInfoData.errorMessage) {
-    throw new Error(`Zoom API error: ${playInfoData.errorMessage}`);
-  }
-
-  const mediaInfo = playInfoData.result?.mediaInfo;
-  if (!mediaInfo) {
-    throw new Error('No media information found in Zoom response.');
-  }
-
-  // Find playUrl
-  let playUrl = mediaInfo.playUrl;
-  if (!playUrl && mediaInfo.multipleSourceInfo?.speakerWithShare?.playUrl) {
-    playUrl = mediaInfo.multipleSourceInfo.speakerWithShare.playUrl;
-  }
-
-  if (!playUrl) {
-    throw new Error('No downloadable video stream URL found for this recording.');
-  }
-
-  // Check file size and accept-ranges with HEAD request
+  // 3. Check file size and accept-ranges
   let totalBytes = 0;
   let supportsRanges = false;
   try {
-    const headRes = await fetch(playUrl, {
+    const headRes = await fetchWithRetry(media.playUrl, {
       method: 'GET',
       headers: {
         'User-Agent': userAgent,
-        'Referer': finalPageUrl,
-        'Cookie': getCookieHeader(),
+        'Referer': media.referer,
+        'Cookie': cookieJar.header(),
         'Range': 'bytes=0-0'
       }
     });
@@ -189,24 +341,23 @@ async function fetchRecordingInfo(shareUrl, password = '') {
     // Ignore head check error
   }
 
-  const topic = mediaInfo.mediaTopic || 'Zoom Recording';
-  const defaultFilename = sanitizeFilename(`${topic}.mp4`);
+  const defaultFilename = sanitizeFilename(`${media.topic}.mp4`);
 
   return {
-    topic,
-    owner: mediaInfo.ownerName || 'Unknown Host',
-    durationSeconds: mediaInfo.mediaDuration || 0,
-    durationFormatted: formatDuration(mediaInfo.mediaDuration || 0),
-    createdTimeStr: mediaInfo.createdTimeStr || '',
-    playUrl,
-    cookies: getCookieHeader(),
-    referer: finalPageUrl,
+    topic: media.topic,
+    owner: media.owner,
+    durationSeconds: media.durationSeconds,
+    durationFormatted: formatDuration(media.durationSeconds),
+    createdTimeStr: media.createdTimeStr,
+    playUrl: media.playUrl,
+    cookies: cookieJar.header(),
+    referer: media.referer,
     userAgent,
     totalBytes,
     totalFormatted: formatBytes(totalBytes),
     defaultFilename,
     supportsRanges,
-    thumbnailUrl: mediaInfo.playThumbnail?.thumbnailUrls?.[0] || null
+    thumbnailUrl: media.thumbnailUrl
   };
 }
 
@@ -251,7 +402,7 @@ async function downloadRecording(info, outputPath, onProgress) {
     headers['Range'] = `bytes=${startByte}-`;
   }
 
-  const res = await fetch(info.playUrl, { headers });
+  const res = await fetchWithRetry(info.playUrl, { headers });
   if (!res.ok && res.status !== 206) {
     throw new Error(`Video stream request failed: HTTP ${res.status} ${res.statusText}`);
   }
